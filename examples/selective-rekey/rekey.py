@@ -56,13 +56,15 @@ def block(model, layer, states):
 
 
 def collect(model, tokenizer, row, plain):
-    base, prompt, _ = predict(model, tokenizer, row)
-    teacher, extra, span = predict(model, tokenizer, row, "\n" + HINT)
+    base, prompt, base_span = predict(model, tokenizer, row)
+    teacher, extra, teacher_span = predict(model, tokenizer, row, "\n" + HINT)
     gold = row["activities"]
     if not isinstance(gold, list):
         raise ValueError("activities must be a labeled array")
     protect = not plain and teacher != gold
     weight = 1.0 if plain or protect else (0.5 if base == gold else 3.0)
+    # Protect the base trajectory even after the two answers diverge.
+    span = base_span if protect else teacher_span
     student = replay(model, prompt, span)
     target = None if protect else replay(model, extra, span)
     p = len(prompt)
@@ -131,6 +133,13 @@ def edited(model, edits, strength):
             hook.remove()
 
 
+def read_jsonl(path):
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            if line.strip():
+                yield json.loads(line)
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser()
@@ -149,20 +158,19 @@ def main():
     if model.config.model_type != "qwen2":
         raise ValueError("Expected a Qwen2.5 text model")
     layers = [[] for _ in model.model.layers]
-    for line in args.fit.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            pairs = collect(model, tokenizer, json.loads(line), args.plain)
-            for rows, pair in zip(layers, pairs, strict=True):
-                rows.append(pair)
+    for row in read_jsonl(args.fit):
+        pairs = collect(model, tokenizer, row, args.plain)
+        for rows, pair in zip(layers, pairs, strict=True):
+            rows.append(pair)
     if not layers[0]:
         raise ValueError("Empty fitting set")
     edits = [fit_layer(rows, model.device) for rows in layers]
-    query = json.loads(args.query.read_text(encoding="utf-8"))
-    base = predict(model, tokenizer, query)[0]
-    teacher = predict(model, tokenizer, query, "\n" + HINT)[0]
-    with edited(model, edits, args.strength):
-        student = predict(model, tokenizer, query)[0]
-    print(json.dumps(dict(base=base, teacher=teacher, student=student), ensure_ascii=False))
+    for query in read_jsonl(args.query):
+        base = predict(model, tokenizer, query)[0]
+        teacher = predict(model, tokenizer, query, "\n" + HINT)[0]
+        with edited(model, edits, args.strength):
+            student = predict(model, tokenizer, query)[0]
+        print(json.dumps(dict(base=base, teacher=teacher, student=student), ensure_ascii=False))
 
 
 if __name__ == "__main__":
